@@ -3,10 +3,29 @@
 //! pixels.
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, Rect, Stroke, Transform};
+use tiny_skia::{
+    FillRule, Paint, Path, PathBuilder, PixmapMut, Rect as SkiaRect, Stroke, Transform,
+};
 
 use crate::config::{HintStyle, Rgba};
 use crate::hints::Hints;
+
+/// A rectangle on the canvas, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Bisect mode's overlay, as premultiplied BGRA bytes, which is how wl_shm's Argb8888
+/// format stores pixels in memory: dimmed black outside the rectangle, a white border
+/// around it and white lines where its quarters meet.
+const BISECT_DIM: [u8; 4] = [0, 0, 0, 0x73];
+const BISECT_BORDER: [u8; 4] = [0xcc, 0xcc, 0xcc, 0xcc];
+const BISECT_SPLIT: [u8; 4] = [0x59, 0x59, 0x59, 0x59];
+const BISECT_BORDER_WIDTH: usize = 2;
 
 /// A labelled window's place on the canvas.
 #[derive(Debug, Clone, Copy)]
@@ -178,6 +197,163 @@ impl Renderer {
             pixel.swap(0, 2);
         }
     }
+
+    /// Draws bisect mode's overlay: `bound`'s inside left clear over the windows, the rest
+    /// dimmed, a border around it, lines where its quarters meet, and the key that picks
+    /// each quarter centred on `labels`' positions. Only `style`'s font and text colour are
+    /// used for those, since they're drawn straight over whatever the monitor shows.
+    ///
+    /// Pixels are written straight into the buffer: this runs on every key press, and going
+    /// through tiny-skia cost tens of milliseconds on a 4K monitor.
+    pub fn draw_bisect(
+        &mut self,
+        canvas: &mut [u8],
+        width: u32,
+        height: u32,
+        bound: Rect,
+        labels: &[(char, (f32, f32))],
+        style: &HintStyle,
+    ) {
+        let (width, height) = (width as usize, height as usize);
+        // One pixel each, in the same layout as the canvas.
+        let (rows, _) = canvas.as_chunks_mut::<4>();
+        if width == 0 || height == 0 || rows.len() < width * height {
+            return;
+        }
+        let rows = &mut rows[..width * height];
+
+        // The rectangle in whole pixels, kept inside the canvas.
+        let clamp = |value: f32, limit: usize| value.round().clamp(0.0, limit as f32) as usize;
+        let (left, top) = (clamp(bound.x, width), clamp(bound.y, height));
+        let (right, bottom) = (
+            clamp(bound.x + bound.width, width),
+            clamp(bound.y + bound.height, height),
+        );
+
+        // One pass over the canvas: dimmed outside the rectangle, clear inside it.
+        for (y, row) in rows.chunks_mut(width).enumerate() {
+            if y < top || y >= bottom {
+                row.fill(BISECT_DIM);
+                continue;
+            }
+            row[..left].fill(BISECT_DIM);
+            row[left..right].fill([0; 4]);
+            row[right..].fill(BISECT_DIM);
+        }
+
+        let border = BISECT_BORDER_WIDTH
+            .min((right - left) / 2)
+            .min((bottom - top) / 2);
+        if border > 0 {
+            // A filled border: its four sides, inside the rectangle's edge.
+            fill_rect(rows, width, left, top, right, top + border, BISECT_BORDER);
+            fill_rect(
+                rows,
+                width,
+                left,
+                bottom - border,
+                right,
+                bottom,
+                BISECT_BORDER,
+            );
+            fill_rect(rows, width, left, top, left + border, bottom, BISECT_BORDER);
+            fill_rect(
+                rows,
+                width,
+                right - border,
+                top,
+                right,
+                bottom,
+                BISECT_BORDER,
+            );
+        }
+        // The quarters' meeting point, through the middle of whatever is left.
+        let (middle_x, middle_y) = ((left + right) / 2, (top + bottom) / 2);
+        fill_rect(
+            rows,
+            width,
+            middle_x,
+            top,
+            middle_x + 1,
+            bottom,
+            BISECT_SPLIT,
+        );
+        fill_rect(
+            rows,
+            width,
+            left,
+            middle_y,
+            right,
+            middle_y + 1,
+            BISECT_SPLIT,
+        );
+        self.draw_bisect_labels(canvas, (width as u32, height as u32), labels, style);
+    }
+
+    /// The key letters, centred on their positions, with a drop shadow so they stay
+    /// readable over windows as well as over the dimmed part.
+    fn draw_bisect_labels(
+        &mut self,
+        canvas: &mut [u8],
+        (width, height): (u32, u32),
+        labels: &[(char, (f32, f32))],
+        style: &HintStyle,
+    ) {
+        if labels.is_empty() {
+            return;
+        }
+        let family = match &style.font.family {
+            Some(name) => Family::Name(name),
+            None => Family::Monospace,
+        };
+        let attrs = Attrs::new()
+            .family(family)
+            .weight(Weight(style.font.weight));
+        let metrics = Metrics::new(style.font.size, style.font.size * 1.2);
+        let shadow = Color::rgba(0, 0, 0, 0xcc);
+        let text_color = color(style.label.text_color);
+        for &(label, (x, y)) in labels {
+            let mut text = Buffer::new(&mut self.fonts, metrics);
+            text.set_text(&label.to_string(), &attrs, Shaping::Advanced, None);
+            text.shape_until_scroll(&mut self.fonts, false);
+            let width_of = text.layout_runs().map(|run| run.line_w).fold(0.0, f32::max);
+            let left = (x - width_of / 2.0).round() as i32;
+            let top = (y - metrics.line_height / 2.0).round() as i32;
+            for (offset, colour) in [((1, 1), shadow), ((0, 0), text_color)] {
+                text.draw(
+                    &mut self.fonts,
+                    &mut self.glyphs,
+                    colour,
+                    |x, y, w, h, colour| {
+                        blend_bgra(
+                            canvas,
+                            (width, height),
+                            (left + offset.0 + x, top + offset.1 + y),
+                            (w, h),
+                            colour,
+                        );
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Fills the `left..right` × `top..bottom` rectangle of `rows`, a canvas `width` pixels
+/// wide. Callers keep the coordinates inside the canvas.
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(
+    rows: &mut [[u8; 4]],
+    width: usize,
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+    colour: [u8; 4],
+) {
+    for row in rows.chunks_mut(width).take(bottom).skip(top) {
+        row[left..right].fill(colour);
+    }
 }
 
 fn color(Rgba { r, g, b, a }: Rgba) -> Color {
@@ -198,7 +374,7 @@ fn rounded_rect(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Option<
     }
     let r = radius.clamp(0.0, width.min(height) / 2.0);
     if r == 0.0 {
-        return Some(PathBuilder::from_rect(Rect::from_xywh(
+        return Some(PathBuilder::from_rect(SkiaRect::from_xywh(
             x, y, width, height,
         )?));
     }
@@ -231,11 +407,39 @@ fn rounded_rect(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Option<
 /// to the canvas. cosmic-text calls this for each run of glyph pixels, with the glyph's
 /// coverage already folded into the colour's alpha.
 fn blend(pixels: &mut [u8], canvas: (u32, u32), at: (i32, i32), size: (u32, u32), color: Color) {
+    blend_premultiplied(pixels, canvas, at, size, color, false);
+}
+
+/// `blend`, for a canvas whose bytes are B, G, R, A in memory, which is how Wayland's
+/// ARGB8888 format stores them.
+fn blend_bgra(
+    pixels: &mut [u8],
+    canvas: (u32, u32),
+    at: (i32, i32),
+    size: (u32, u32),
+    color: Color,
+) {
+    blend_premultiplied(pixels, canvas, at, size, color, true);
+}
+
+fn blend_premultiplied(
+    pixels: &mut [u8],
+    canvas: (u32, u32),
+    at: (i32, i32),
+    size: (u32, u32),
+    color: Color,
+    bgra: bool,
+) {
     let alpha = u32::from(color.a());
     if alpha == 0 {
         return;
     }
-    let source = [color.r(), color.g(), color.b()].map(|c| u32::from(c) * alpha / 255);
+    let channels = if bgra {
+        [color.b(), color.g(), color.r()]
+    } else {
+        [color.r(), color.g(), color.b()]
+    };
+    let source = channels.map(|c| u32::from(c) * alpha / 255);
     let x_range = at.0.max(0)..(at.0 + size.0 as i32).min(canvas.0 as i32);
     let y_range = at.1.max(0)..(at.1 + size.1 as i32).min(canvas.1 as i32);
     for y in y_range {
@@ -262,7 +466,7 @@ mod tests {
             let path = rounded_rect(10.0, 20.0, 30.0, 12.0, radius).unwrap();
             assert_eq!(
                 path.bounds(),
-                Rect::from_xywh(10.0, 20.0, 30.0, 12.0).unwrap(),
+                SkiaRect::from_xywh(10.0, 20.0, 30.0, 12.0).unwrap(),
                 "radius {radius}"
             );
         }

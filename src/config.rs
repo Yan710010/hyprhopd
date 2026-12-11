@@ -35,12 +35,14 @@ use std::time::Duration;
 
 use hyprlang::{ConfigOptions, ConfigValue, ParseResult};
 
+use crate::bisect::Quadrant;
 use crate::easing::Curve;
 use crate::motion::{Direction, ScrollDirection, Speed};
 use crate::{Action, MouseButton};
 
-/// warpd's normal-mode keys, used for every action the config doesn't bind.
-const DEFAULT_BINDS: [(&str, Action); 10] = [
+/// warpd's normal-mode keys and hyprhopd's bisect-mode keys, used for every action the
+/// config doesn't bind.
+const DEFAULT_BINDS: [(&str, Action); 20] = [
     ("h", Action::Move(Direction::Left)),
     ("j", Action::Move(Direction::Down)),
     ("k", Action::Move(Direction::Up)),
@@ -51,6 +53,17 @@ const DEFAULT_BINDS: [(&str, Action); 10] = [
     ("comma", Action::Button(MouseButton::Middle)),
     ("period", Action::Button(MouseButton::Right)),
     ("escape", Action::Exit),
+    // Bisect mode: one key per corner, on the home row like normal mode's.
+    ("b", Action::Bisect),
+    ("d", Action::BisectQuarter(Quadrant::UpLeft)),
+    ("k", Action::BisectQuarter(Quadrant::UpRight)),
+    ("f", Action::BisectQuarter(Quadrant::DownLeft)),
+    ("j", Action::BisectQuarter(Quadrant::DownRight)),
+    ("space", Action::BisectFinish),
+    ("backspace", Action::BisectBack),
+    ("m", Action::BisectButton(MouseButton::Left)),
+    ("comma", Action::BisectButton(MouseButton::Middle)),
+    ("period", Action::BisectButton(MouseButton::Right)),
 ];
 
 /// Pointer speed in px/s.
@@ -149,6 +162,22 @@ pub struct NormalConfig {
     pub binds: Vec<Bind>,
     pub speed: Speed,
     pub scroll_speed: Speed,
+}
+
+/// Bisect mode has no settings besides its keys yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BisectConfig {
+    pub binds: Vec<Bind>,
+}
+
+impl BisectConfig {
+    /// The key bound to `action` without modifiers, for showing it next to the cross.
+    pub fn key_for(&self, action: Action) -> Option<&str> {
+        self.binds
+            .iter()
+            .find(|bind| bind.action == action && bind.mods.is_empty())
+            .map(|bind| bind.key.as_str())
+    }
 }
 
 /// An sRGB colour with straight (not premultiplied) alpha.
@@ -281,6 +310,7 @@ pub struct Animations {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub normal: NormalConfig,
+    pub bisect: BisectConfig,
     pub pane: PaneConfig,
     pub window: WindowConfig,
     pub animations: Animations,
@@ -288,14 +318,22 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
+        // Each default bind belongs to the section whose actions accept it.
+        let defaults = || {
+            DEFAULT_BINDS
+                .iter()
+                .map(|&(key, action)| Bind::default_for(key, action))
+        };
         Config {
             normal: NormalConfig {
-                binds: DEFAULT_BINDS
-                    .iter()
-                    .map(|&(key, action)| Bind::default_for(key, action))
+                binds: defaults()
+                    .filter(|bind| bind.action.in_normal_mode())
                     .collect(),
                 speed: DEFAULT_SPEED,
                 scroll_speed: DEFAULT_SCROLL_SPEED,
+            },
+            bisect: BisectConfig {
+                binds: defaults().filter(|bind| bind.action.in_bisect()).collect(),
             },
             pane: PaneConfig::default(),
             window: WindowConfig::default(),
@@ -353,6 +391,7 @@ fn parse_with(run: impl FnOnce(&mut hyprlang::Config) -> ParseResult<()>) -> Loa
     });
     // Registering `bind` as a handler keeps every bind line instead of only the last.
     parser.register_category_handler_fn("normal", "bind", |_| Ok(()));
+    parser.register_category_handler_fn("bisect", "bind", |_| Ok(()));
     parser.register_category_handler_fn("animations", "bezier", |_| Ok(()));
     if let Err(err) = run(&mut parser) {
         return Loaded::Broken(err.to_string());
@@ -361,26 +400,24 @@ fn parse_with(run: impl FnOnce(&mut hyprlang::Config) -> ParseResult<()>) -> Loa
     let mut warnings = Vec::new();
     let mut config = Config::default();
 
-    let lines = parser
-        .get_handler_calls("normal:bind")
-        .cloned()
-        .unwrap_or_default();
-    let binds: Vec<Bind> = lines
-        .iter()
-        .filter_map(|line| match parse_bind(line) {
-            Ok(bind) => Some(bind),
-            Err(reason) => {
-                warnings.push(format!("normal: bind = {line}: {reason}"));
-                None
-            }
-        })
-        .collect();
     // A bind for an action replaces that action's defaults; other defaults stay.
-    config
-        .normal
-        .binds
-        .retain(|default| !binds.iter().any(|bind| bind.action == default.action));
-    config.normal.binds.extend(binds);
+    let sections = [
+        (
+            "normal",
+            &mut config.normal.binds,
+            Action::in_normal_mode as fn(Action) -> bool,
+        ),
+        (
+            "bisect",
+            &mut config.bisect.binds,
+            Action::in_bisect as fn(Action) -> bool,
+        ),
+    ];
+    for (section, defaults, allowed) in sections {
+        let binds = read_binds(&parser, section, allowed, &mut warnings);
+        defaults.retain(|default| !binds.iter().any(|bind| bind.action == default.action));
+        defaults.extend(binds);
+    }
 
     config.normal.speed = read_speed(&parser, "speed", DEFAULT_SPEED, &mut warnings);
     config.normal.scroll_speed =
@@ -405,8 +442,32 @@ fn parse_with(run: impl FnOnce(&mut hyprlang::Config) -> ParseResult<()>) -> Loa
     Loaded::Parsed(Box::new(config), warnings)
 }
 
-/// Parses `MODS, key, action`, as in `SHIFT CTRL, h, left`.
-fn parse_bind(value: &str) -> Result<Bind, String> {
+/// Every `bind` line in one section, skipping the ones whose action that section can't use.
+fn read_binds(
+    parser: &hyprlang::Config,
+    section: &str,
+    allowed: fn(Action) -> bool,
+    warnings: &mut Vec<String>,
+) -> Vec<Bind> {
+    let lines = parser
+        .get_handler_calls(&format!("{section}:bind"))
+        .cloned()
+        .unwrap_or_default();
+    lines
+        .iter()
+        .filter_map(|line| match parse_bind(line, allowed) {
+            Ok(bind) => Some(bind),
+            Err(reason) => {
+                warnings.push(format!("{section}: bind = {line}: {reason}"));
+                None
+            }
+        })
+        .collect()
+}
+
+/// Parses `MODS, key, action`, as in `SHIFT CTRL, h, left`, and checks that `allowed`
+/// accepts the action: normal mode has no bisect corners and bisect mode no movement.
+fn parse_bind(value: &str, allowed: fn(Action) -> bool) -> Result<Bind, String> {
     let parts: Vec<&str> = value.split(',').map(str::trim).collect();
     let [mods, key, action] = parts[..] else {
         return Err("expected MODS, key, action".to_string());
@@ -415,7 +476,7 @@ fn parse_bind(value: &str) -> Result<Bind, String> {
         return Err("missing key".to_string());
     }
     let action = Action::from_id(action)
-        .filter(|action| action.in_normal_mode())
+        .filter(|action| allowed(*action))
         .ok_or_else(|| format!("unknown action \"{action}\""))?;
     Ok(Bind {
         mods: mods.split_whitespace().map(str::to_string).collect(),
@@ -1005,8 +1066,11 @@ mod tests {
     }
 
     #[test]
-    fn default_binds_exist_for_every_normal_mode_action() {
+    fn default_binds_exist_for_every_mode_action() {
         for action in Action::ALL.into_iter().filter(|a| a.in_normal_mode()) {
+            assert!(default_binds(action).next().is_some(), "{action:?}");
+        }
+        for action in Action::ALL.into_iter().filter(|a| a.in_bisect()) {
             assert!(default_binds(action).next().is_some(), "{action:?}");
         }
     }
@@ -1079,10 +1143,50 @@ mod tests {
     }
 
     #[test]
+    fn bisect_keys_can_be_shown_next_to_the_cross() {
+        let config = Config::default();
+        let keys: Vec<Option<&str>> = [
+            Quadrant::UpLeft,
+            Quadrant::UpRight,
+            Quadrant::DownLeft,
+            Quadrant::DownRight,
+        ]
+        .into_iter()
+        .map(|quadrant| config.bisect.key_for(Action::BisectQuarter(quadrant)))
+        .collect();
+        assert_eq!(keys, [Some("d"), Some("k"), Some("f"), Some("j")]);
+        // Modified binds aren't shown, since one letter can't say which modifier.
+        let (config, _) = parsed("bisect {\n  bind = SHIFT, u, bisect_up_left\n}\n");
+        assert_eq!(
+            config
+                .bisect
+                .key_for(Action::BisectQuarter(Quadrant::UpLeft)),
+            None
+        );
+    }
+
+    #[test]
     fn the_example_config_is_valid() {
         let (config, warnings) = parsed(include_str!("../examples/hyprhopd.conf"));
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(config.normal.binds, Config::default().normal.binds);
+        // Order inside a section doesn't matter, only which keys each action gets.
+        let written: Vec<String> = config
+            .bisect
+            .binds
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let defaults: Vec<String> = Config::default()
+            .bisect
+            .binds
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            written.iter().collect::<std::collections::BTreeSet<_>>(),
+            defaults.iter().collect::<std::collections::BTreeSet<_>>()
+        );
         assert_eq!(
             config.animations.pane_in.duration,
             Duration::from_millis(150)

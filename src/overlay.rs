@@ -231,6 +231,8 @@ impl State {
     pub fn overlay_configured(&mut self, layer: &LayerSurface, size: (u32, u32)) {
         if self.owns_pane_layer(layer) {
             self.pane_configured(size);
+        } else if self.owns_bisect_layer(layer) {
+            self.bisect_configured(size);
         } else {
             self.window_configured(layer, size);
         }
@@ -255,6 +257,9 @@ impl State {
         if self.owns_pane_layer(layer) {
             self.pane = None;
             info!("pane mode off");
+        } else if self.owns_bisect_layer(layer) {
+            self.bisect = None;
+            info!("bisect mode off");
         } else if self.owns_window_layer(layer) {
             self.window = None;
             info!("window mode off");
@@ -269,6 +274,11 @@ impl State {
             && pane.overlay.surface() == surface
         {
             return Some(&mut pane.overlay);
+        }
+        if let Some(bisect) = self.bisect.as_mut()
+            && bisect.overlay.surface() == surface
+        {
+            return Some(&mut bisect.overlay);
         }
         self.window
             .as_mut()

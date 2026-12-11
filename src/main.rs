@@ -1,3 +1,4 @@
+mod bisect;
 mod config;
 mod easing;
 mod handlers;
@@ -52,6 +53,7 @@ use wayland_client::{
     },
 };
 
+use bisect::{BisectMode, Quadrant};
 use config::{Config, Loaded};
 use handlers::{AlphaModifierData, ManagerData, VirtualPointerData};
 use motion::{Direction, HeldKeys, ScrollDirection, ScrollKeys, Speed};
@@ -93,7 +95,8 @@ impl MouseButton {
 }
 
 /// Each global shortcut hyprhopd registers with Hyprland. `Normal`, `Pane` and `Window`
-/// are bound by the user in Hyprland's config; the rest are bound by hyprhopd's own submap.
+/// are bound by the user in Hyprland's config; the rest are bound by hyprhopd's own
+/// submaps: `Bisect` in normal mode's, the bisect keys in bisect mode's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Normal,
@@ -103,10 +106,15 @@ pub enum Action {
     Move(Direction),
     Scroll(ScrollDirection),
     Button(MouseButton),
+    Bisect,
+    BisectQuarter(Quadrant),
+    BisectBack,
+    BisectFinish,
+    BisectButton(MouseButton),
 }
 
 impl Action {
-    const ALL: [Action; 13] = [
+    const ALL: [Action; 23] = [
         Action::Normal,
         Action::Pane,
         Action::Window,
@@ -120,6 +128,16 @@ impl Action {
         Action::Button(MouseButton::Left),
         Action::Button(MouseButton::Middle),
         Action::Button(MouseButton::Right),
+        Action::Bisect,
+        Action::BisectQuarter(Quadrant::UpLeft),
+        Action::BisectQuarter(Quadrant::UpRight),
+        Action::BisectQuarter(Quadrant::DownLeft),
+        Action::BisectQuarter(Quadrant::DownRight),
+        Action::BisectBack,
+        Action::BisectFinish,
+        Action::BisectButton(MouseButton::Left),
+        Action::BisectButton(MouseButton::Middle),
+        Action::BisectButton(MouseButton::Right),
     ];
 
     fn id(self) -> &'static str {
@@ -137,6 +155,16 @@ impl Action {
             Action::Button(MouseButton::Left) => "button_left",
             Action::Button(MouseButton::Middle) => "button_middle",
             Action::Button(MouseButton::Right) => "button_right",
+            Action::Bisect => "bisect",
+            Action::BisectQuarter(Quadrant::UpLeft) => "bisect_up_left",
+            Action::BisectQuarter(Quadrant::UpRight) => "bisect_up_right",
+            Action::BisectQuarter(Quadrant::DownLeft) => "bisect_down_left",
+            Action::BisectQuarter(Quadrant::DownRight) => "bisect_down_right",
+            Action::BisectBack => "bisect_back",
+            Action::BisectFinish => "bisect_finish",
+            Action::BisectButton(MouseButton::Left) => "bisect_button_left",
+            Action::BisectButton(MouseButton::Middle) => "bisect_button_middle",
+            Action::BisectButton(MouseButton::Right) => "bisect_button_right",
         }
     }
 
@@ -149,6 +177,11 @@ impl Action {
             Action::Move(_) => "Move the pointer (normal mode)",
             Action::Scroll(_) => "Scroll (normal mode)",
             Action::Button(_) => "Press a mouse button (normal mode)",
+            Action::Bisect => "Start bisecting the screen (normal mode)",
+            Action::BisectQuarter(_) => "Keep that quarter of the screen (bisect mode)",
+            Action::BisectBack => "Undo the last bisect step (bisect mode)",
+            Action::BisectFinish => "Stop bisecting, fine-tune in normal mode (bisect mode)",
+            Action::BisectButton(_) => "Press a mouse button (bisect mode)",
         }
     }
 
@@ -159,7 +192,28 @@ impl Action {
 
     /// Whether the action can be bound inside normal mode.
     fn in_normal_mode(self) -> bool {
-        !matches!(self, Action::Normal | Action::Pane | Action::Window)
+        !matches!(
+            self,
+            Action::Normal
+                | Action::Pane
+                | Action::Window
+                | Action::BisectQuarter(_)
+                | Action::BisectBack
+                | Action::BisectFinish
+                | Action::BisectButton(_)
+        )
+    }
+
+    /// Whether the action can be bound inside bisect mode.
+    fn in_bisect(self) -> bool {
+        matches!(
+            self,
+            Action::Exit
+                | Action::BisectQuarter(_)
+                | Action::BisectBack
+                | Action::BisectFinish
+                | Action::BisectButton(_)
+        )
     }
 }
 
@@ -220,6 +274,9 @@ pub struct State {
     mode: Option<ActiveMode>,
     pane: Option<PaneMode>,
     window: Option<WindowMode>,
+    bisect: Option<BisectMode>,
+    /// Name of the most recently installed bisect submap, if installing succeeded.
+    bisect_submap: Option<String>,
     /// Overlays of a pane or window mode that ended, while they fade out.
     fading_out: Vec<Overlay>,
 }
@@ -307,6 +364,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         mode: None,
         pane: None,
         window: None,
+        bisect: None,
+        bisect_submap: None,
         fading_out: Vec::new(),
     };
 
@@ -351,7 +410,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .map_err(|e| format!("cannot add Hyprland events to the event loop: {e}"))?;
 
-    info!("registered {APP_ID}:normal, {APP_ID}:pane and {APP_ID}:window, waiting for shortcuts");
+    // The modes the user binds in Hyprland's config; the rest are bound by hyprhopd.
+    let modes: Vec<String> = [Action::Normal, Action::Pane, Action::Window, Action::Bisect]
+        .into_iter()
+        .map(|action| format!("{APP_ID}:{}", action.id()))
+        .collect();
+    info!("registered {}, waiting for shortcuts", modes.join(", "));
 
     WaylandSource::new(conn, queue)
         .insert(event_loop.handle())
@@ -482,6 +546,52 @@ impl State {
                 }
             }
         }
+        // Bisect mode's keys get a submap of their own: it reuses no normal-mode key.
+        let bisect_name = format!(
+            "{SUBMAP_PREFIX}{}-{}-bisect",
+            std::process::id(),
+            self.submap_generation
+        );
+        let mut bisect_installed = Vec::new();
+        for bind in &self.config.bisect.binds {
+            match install_bind(&bisect_name, bind) {
+                Ok(()) => bisect_installed.push(bind.action),
+                Err(err) => warnings.push(format!("bisect: {bind}: {err}")),
+            }
+        }
+        for action in Action::ALL.into_iter().filter(|a| a.in_bisect()) {
+            if bisect_installed.contains(&action) {
+                continue;
+            }
+            for bind in config::default_binds(action) {
+                match install_bind(&bisect_name, &bind) {
+                    Ok(()) => {
+                        bisect_installed.push(action);
+                        warnings.push(format!(
+                            "bisect: no bind for {} could be installed, using the default {bind}",
+                            action.id()
+                        ));
+                    }
+                    Err(err) => warnings.push(format!("bisect: {bind}: {err}")),
+                }
+            }
+        }
+        if !bisect_installed.contains(&Action::Exit) {
+            error!("bisect mode is unavailable: no exit bind could be installed");
+            self.bisect_submap = None;
+        } else {
+            // Since Hyprland 0.57 the catch-all below swallows mouse input too, so the
+            // buttons and wheel need do-nothing binds to stay out of its way.
+            if let Err(err) = hyprland::eval(&hyprland::mouse_passthrough_lua(&bisect_name)) {
+                warnings.push(format!("bisect: clicks may not reach windows: {err}"));
+            }
+            // Last, so it's clear every real bind went in first.
+            if let Err(err) = hyprland::eval(&hyprland::catchall_lua(&bisect_name)) {
+                warnings.push(format!("bisect: other keys won't be blocked: {err}"));
+            }
+            info!("installed submap {bisect_name}");
+            self.bisect_submap = Some(bisect_name);
+        }
         if !installed.contains(&Action::Exit) {
             error!("normal mode is unavailable: no exit bind could be installed");
             self.submap = None;
@@ -585,6 +695,8 @@ impl State {
         match event {
             // A reload wipes every bind added at runtime, including hyprhopd's submap.
             "configreloaded" => {
+                // Bisect's keys were in the wiped submap, so it can't continue.
+                self.cancel_bisect();
                 let warnings = self.install_submap();
                 self.report(&warnings);
                 self.disable_layer_animation();
@@ -593,6 +705,15 @@ impl State {
             // so no button stays pressed and no timer keeps running.
             "submap" if self.mode.as_ref().is_some_and(|mode| mode.submap != data) => {
                 self.exit_mode();
+            }
+            // Another submap took over while bisecting. An empty one is hyprhopd's own
+            // reset on the way in or out, which arrives after bisect mode already moved on.
+            "submap"
+                if self.bisect.is_some()
+                    && !data.is_empty()
+                    && Some(data) != self.bisect_submap.as_deref() =>
+            {
+                self.cancel_bisect();
             }
             _ if self.pane.is_some() => self.pane_hyprland_event(event, data),
             _ if self.window.is_some() => self.window_hyprland_event(event),
@@ -609,13 +730,18 @@ impl State {
             (Action::Move(direction), _) => self.set_moving(direction, pressed),
             (Action::Scroll(direction), _) => self.set_scrolling(direction, pressed),
             (Action::Button(button), _) => self.set_button(button, pressed),
+            (Action::Bisect, true) => self.enter_bisect_mode(qh),
+            (Action::BisectQuarter(quadrant), true) => self.bisect_step(quadrant),
+            (Action::BisectBack, true) => self.bisect_back(),
+            (Action::BisectFinish, true) => self.finish_bisect(),
+            (Action::BisectButton(button), _) => self.set_bisect_button(button, pressed),
             _ => {}
         }
     }
 
     /// Whether one of hyprhopd's modes is active; only one can be at a time.
     fn busy(&self) -> bool {
-        self.mode.is_some() || self.pane.is_some() || self.window.is_some()
+        self.mode.is_some() || self.pane.is_some() || self.window.is_some() || self.bisect.is_some()
     }
 
     fn enter_normal_mode(&mut self) {
@@ -650,6 +776,8 @@ impl State {
 
     fn exit_mode(&mut self) {
         self.stop_motion();
+        // Bisect mode runs outside normal mode, so this can be the only mode on.
+        self.cancel_bisect();
         let timestamp = self.timestamp();
         let Some(mode) = self.mode.take() else {
             return;

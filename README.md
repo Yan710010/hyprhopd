@@ -13,6 +13,9 @@ Control the pointer from the keyboard on [Hyprland](https://hypr.land), in the s
   there, then fine-tune and click in normal mode.
 - **Window mode**: a label on every window you can see, on every monitor. Type one to
   focus that window.
+- **Bisect mode**: the screen halves to a quarter per key press, and the pointer lands in
+  the middle of whatever is left. Built for getting close quickly, then fine-tuning in
+  normal mode.
 - **Its own config file**: binds, speeds, label styling and fades all live in
   `hyprhopd.conf`, in Hyprland's config syntax. Saving the file applies it, with no
   restart needed.
@@ -89,6 +92,27 @@ so after updating, running `hyprhopd` once more switches to the new version.
 While normal mode is on, other keys do nothing. These are the defaults; every key can be
 rebound, see [Binds](#binds).
 
+### Bisect mode
+
+A quick way to get the pointer across the screen: each key press keeps one quarter of
+the remaining rectangle and jumps the pointer to the middle of it, so the area shrinks
+fourfold every step. Once it's small enough, `Space` carries on in normal mode from that
+point, for fine-tuning and clicking.
+
+| Key | Action |
+|---|---|
+| `d` `k` | Keep the top-left / top-right quarter |
+| `f` `j` | Keep the bottom-left / bottom-right quarter |
+| `m` `,` `.` | Left, middle, right click, where the pointer is |
+| `Backspace` | Undo the last step |
+| `Space` | Stop bisecting, switch to normal mode |
+| `Escape` | Leave |
+
+The rectangle that's left is drawn over the monitor the pointer is on, dimmed outside,
+with a cross marking the four quarters and each quarter's key next to it, in pane mode's
+font and text colour. Bisect mode starts from normal mode with `b`, or from any Hyprland
+bind: `hl.bind("SUPER + comma", hl.dsp.global("hyprhopd:bisect"))`.
+
 ### Pane mode
 
 1. Labels appear over the focused window, and typed letters change colour.
@@ -137,7 +161,13 @@ speeds until you leave it.
 normal {
     bind = MODS, key, action
 }
+bisect {
+    bind = MODS, key, action
+}
 ```
+
+Normal mode's binds go under `normal`, bisect mode's under `bisect`; each section accepts
+only its own actions, and an action bound in the wrong section is skipped with a warning.
 
 - `MODS` is empty or space-separated, like `SHIFT` or `SHIFT CTRL`.
 - `key` is a Hyprland key name, like `h`, `comma` or `escape`.
@@ -157,7 +187,18 @@ normal {
 | `button_middle` | `comma` |
 | `button_right` | `period` |
 | `exit` | `escape` |
+| `bisect` | `b` |
+| `bisect_up_left` | `d` |
+| `bisect_up_right` | `k` |
+| `bisect_down_left` | `f` |
+| `bisect_down_right` | `j` |
+| `bisect_finish` | `space` |
+| `bisect_back` | `backspace` |
+| `bisect_button_left` | `m` |
+| `bisect_button_middle` | `comma` |
+| `bisect_button_right` | `period` |
 
+`exit` is the one action both sections accept, so bisect mode can have its own exit key.
 Pane and window mode's `Escape` and `Backspace` are fixed for now.
 
 ### Normal mode options

@@ -181,6 +181,21 @@ pub fn layout_bounds(monitors: &[Monitor]) -> (f64, f64, f64, f64) {
     (left, top, right - left, bottom - top)
 }
 
+/// The pointer's position in layout coordinates.
+pub fn cursor_position() -> Result<(f64, f64), String> {
+    let reply = request("cursorpos").map_err(|err| err.to_string())?;
+    let (x, y) = reply
+        .split_once(',')
+        .ok_or_else(|| format!("unexpected cursorpos reply: {reply}"))?;
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<f64>()
+            .map_err(|err| format!("unexpected cursorpos reply: {err}"))
+    };
+    Ok((parse(x)?, parse(y)?))
+}
+
 /// Hyprland's `decoration:rounding`: the radius of window corners, in pixels.
 pub fn window_rounding() -> Result<i64, String> {
     #[derive(Deserialize)]
